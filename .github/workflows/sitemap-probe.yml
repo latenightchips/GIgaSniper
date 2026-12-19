@@ -114,7 +114,64 @@ jobs:
           print(f"Allowed candidate X280 product URLs: {len(matches)}")
           for link in sorted(matches)[:25]:
               print(link)
-          print("Diagnostic only. No product pages were fetched and no notifications were sent.")
+          # A single public ThinkPad page is inspected for product-data structure.
+          # Never request a disallowed URL or follow a redirect.
+          import json
+          from html.parser import HTMLParser
+          class ProductData(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.capture = False
+                  self.chunks = []
+                  self.blocks = []
+                  self.meta = []
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == "script" and a.get("type") == "application/ld+json":
+                      self.capture = True
+                      self.chunks = []
+                  if tag == "meta" and any(k in a for k in ("itemprop","property","name")):
+                      key = a.get("itemprop") or a.get("property") or a.get("name")
+                      if re.search(r"product|price|availability|description|title", str(key), re.I):
+                          self.meta.append((key, (a.get("content") or "")[:400]))
+              def handle_data(self, data):
+                  if self.capture:
+                      self.chunks.append(data)
+              def handle_endtag(self, tag):
+                  if tag == "script" and self.capture:
+                      self.blocks.append("".join(self.chunks))
+                      self.capture = False
+          sample = next((x for x in sorted(products) if "lenovo-thinkpad-" in x.lower() and rp.can_fetch(UA, x)), None)
+          if sample:
+              time.sleep(pause)
+              page = fetch(sample, 5_000_000).decode("utf-8", errors="replace")
+              parser = ProductData()
+              parser.feed(page)
+              print(f"Sample product URL: {sample}")
+              print(f"JSON-LD blocks: {len(parser.blocks)}")
+              for block in parser.blocks[:5]:
+                  try:
+                      obj = json.loads(block)
+                      def summarize(node):
+                          if isinstance(node, list):
+                              for child in node:
+                                  summarize(child)
+                          elif isinstance(node, dict):
+                              print("JSON-LD type:", node.get("@type"), "keys:", sorted(node))
+                              if node.get("@type") == "Product" or "offers" in node:
+                                  overview = {k: node[k] for k in ("name", "sku", "offers", "additionalProperty") if k in node}
+                                  if "description" in node:
+                                      overview["description_preview"] = str(node["description"])[:220]
+                                  print("Product fields:", json.dumps(overview, ensure_ascii=False)[:2000])
+                              if "@graph" in node:
+                                  summarize(node["@graph"])
+                      summarize(obj)
+                  except ValueError:
+                      print("JSON-LD block could not be decoded")
+              print("Relevant meta data:", json.dumps(parser.meta[:15], ensure_ascii=False))
+          else:
+              print("No representative permitted ThinkPad link in sitemap.")
+          print("Diagnostic only. No notifications were sent.")
           if queue:
               print("Coverage is incomplete because the diagnostic request limit was reached.")
           PY

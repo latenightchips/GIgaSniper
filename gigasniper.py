@@ -176,7 +176,7 @@ DETAIL_PRICE = re.compile(r"(?<![\d.,])(\d{1,3}(?:[ .]\d{3})+|\d+)\s*,\s*-\s*(?:
 WAREHOUSE_STOCK = re.compile(r"Centrální\s+sklad\s*\d+\s*skladem\s*(?:>\s*)?[1-9]\d*\s*ks\b",re.I)
 WAREHOUSE_OUT = re.compile(r"Centrální\s+sklad\s*\d+\s*(?:nedostupné|není skladem|skladem\s*0\s*ks|vyprodáno)",re.I)
 
-def parse_detail(html, url):
+def parse_detail(html, url, diagnostic=False):
     link = PAGE_LINK.fullmatch(urlsplit(url).path)
     if not is_canonical(url) or not link:
         raise MonitorError("Not a canonical product URL")
@@ -204,6 +204,8 @@ def parse_detail(html, url):
     out_count = len(WAREHOUSE_OUT.findall(availability))
     warehouse_count = len(re.findall(r"Centrální\s+sklad\s*\d+", availability, re.I))
     if not warehouse_count or stock_count + out_count != warehouse_count:
+        if diagnostic:
+            logging.info("Warehouse diagnostic: labels=%d in=%d out=%d; primary availability excerpt: %s",warehouse_count,stock_count,out_count,availability[:350])
         raise MonitorError(f"Warehouse status ambiguous for SKU {code}")
     return {"code":code, "name":name, "ram":int(next(iter(ram))), "price":px,
             "stock":bool(stock_count), "url":url}
@@ -278,7 +280,7 @@ def live_scan(interval, validate_sample=False):
         if not sample:
             raise MonitorError("No permitted representative ThinkPad sample")
         time.sleep(pause)
-        row = parse_detail(fetch_public(sample,5_000_000).decode("utf-8"),sample)
+        row = parse_detail(fetch_public(sample,5_000_000).decode("utf-8"),sample,diagnostic=True)
         logging.info("Representative sample: %s | SKU %s | %s GB | %s CZK | in stock: %s",row["name"],row["code"],row["ram"],row["price"],row["stock"])
     return found
 

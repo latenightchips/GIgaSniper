@@ -110,6 +110,13 @@ class DetailTests(unittest.TestCase):
     def test_out_and_variant_not_mixed(self):
         row = g.parse_detail(detail(stock="nedostupné"),self.URL)
         self.assertFalse(row["stock"])
+    def test_warehouse_tooltips_and_summary(self):
+        html = detail().replace("<div>Centrální sklad 1 skladem", "<div>Centrální sklad 1 contact tooltip</div><div>Centrální sklad 2 contact tooltip</div><div>Centrální sklad 1 skladem")
+        self.assertTrue(g.parse_detail(html,self.URL)["stock"])
+    def test_conflicting_warehouse_labels(self):
+        html = detail().replace("<div>Centrální sklad 2 nedostupné", "<div>Centrální sklad 1 nedostupné</div><div>Centrální sklad 2 nedostupné")
+        with self.assertRaises(g.MonitorError):
+            g.parse_detail(html,self.URL)
     def test_unknown_warehouse(self):
         with self.assertRaises(g.MonitorError):
             g.parse_detail(detail(stock="???"),self.URL)

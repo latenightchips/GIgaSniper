@@ -173,8 +173,8 @@ class DetailHTML(HTMLParser):
             self.after.append(data)
 
 DETAIL_PRICE = re.compile(r"(?<![\d.,])(\d{1,3}(?:[ .]\d{3})+|\d+)\s*,\s*-\s*(?:Cena\s+)?s\s*DPH\b",re.I)
-WAREHOUSE_STOCK = re.compile(r"Centrální\s+sklad\s*\d+\s*skladem\s*(?:>\s*)?[1-9]\d*\s*ks\b",re.I)
-WAREHOUSE_OUT = re.compile(r"Centrální\s+sklad\s*\d+\s*(?:nedostupné|není skladem|skladem\s*0\s*ks|vyprodáno)",re.I)
+WAREHOUSE_STOCK = re.compile(r"Centrální\s+sklad\s*(\d+)\s*skladem\s*(?:>\s*)?[1-9]\d*\s*ks\b",re.I)
+WAREHOUSE_OUT = re.compile(r"Centrální\s+sklad\s*(\d+)\s*(?:nedostupné|není skladem|skladem\s*0\s*ks|vyprodáno)",re.I)
 
 def parse_detail(html, url, diagnostic=False):
     link = PAGE_LINK.fullmatch(urlsplit(url).path)
@@ -200,15 +200,17 @@ def parse_detail(html, url, diagnostic=False):
         raise MonitorError(f"Product RAM or price ambiguous for SKU {code}")
     # Stock status comes from this SKU's availability block, not other variants.
     availability = main[prices[0].end():]
-    stock_count = len(WAREHOUSE_STOCK.findall(availability))
-    out_count = len(WAREHOUSE_OUT.findall(availability))
-    warehouse_count = len(re.findall(r"Centrální\s+sklad\s*\d+", availability, re.I))
-    if not warehouse_count or stock_count + out_count != warehouse_count:
+    # The page repeats warehouse names in contact tooltips. Compare unique IDs
+    # to the authoritative label immediately followed by a stock status.
+    in_ids = set(WAREHOUSE_STOCK.findall(availability))
+    out_ids = set(WAREHOUSE_OUT.findall(availability))
+    warehouse_ids = set(re.findall(r"Centrální\s+sklad\s*(\d+)", availability, re.I))
+    if not warehouse_ids or in_ids & out_ids or in_ids | out_ids != warehouse_ids:
         if diagnostic:
-            logging.info("Warehouse diagnostic: labels=%d in=%d out=%d; primary availability excerpt: %s",warehouse_count,stock_count,out_count,availability[:350])
+            logging.info("Warehouse diagnostic: labels=%s in=%s out=%s",sorted(warehouse_ids),sorted(in_ids),sorted(out_ids))
         raise MonitorError(f"Warehouse status ambiguous for SKU {code}")
     return {"code":code, "name":name, "ram":int(next(iter(ram))), "price":px,
-            "stock":bool(stock_count), "url":url}
+            "stock":bool(in_ids), "url":url}
 
 def parse_rows(cards, empty=False, pagination=False, count=None):
     if pagination:

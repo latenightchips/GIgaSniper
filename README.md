@@ -48,6 +48,6 @@ The local version is one-shot. The GitHub workflow is what runs independently wh
 
 ## Verification status
 
-- 27 offline unit tests passed, including sitemap format and origin restrictions, target matching, product identity, unaffected alert deduplication, and refusal behavior.
+- 29 offline unit tests passed, including sitemap format and origin restrictions, target matching, product identity, unaffected alert deduplication, and refusal behavior.
 - Sitemap and a representative ThinkPad product page were fetched successfully by the separate GitHub diagnostic. No X280 product currently appeared in the sitemap.
 - Validation of live primary-product parsing is performed on the next code push. Real matching X280 parsing and Discord delivery still need confirmation. No secrets are committed.

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Read-only, one-shot Gigacomputer X280 monitor."""
 import argparse
+import gzip
+import io
+from html.parser import HTMLParser
+from xml.etree import ElementTree as ET
 import json
 import logging
 import os
@@ -15,8 +19,11 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.robotparser import RobotFileParser
 
-URL = "https://www.gigacomputer.cz/hledani/?q=ThinkPad%20X280"
-UA = "GigaSniper/2.0 (personal stock alert)"
+ORIGIN = "https://www.gigacomputer.cz"
+SITEMAP = ORIGIN + "/export/sitemap/"
+MAX_SITEMAP_BYTES = 50_000_000
+MAX_CANDIDATES = 6
+UA = "GigaSniper/3.0 (personal stock alert)"
 MODEL = re.compile(r"\bThinkPad\s+X280\b", re.I)
 PRICE = re.compile(r"(?<!\d)(\d{1,3}(?:[ .]\d{3})+|\d+)\s*,\s*-\s*s\s*DPH\b", re.I)
 RAM = re.compile(r"(?:^|,)\s*(\d+)\s*GB\s*(?=,|$)", re.I)
@@ -74,28 +81,132 @@ def handle_http(status, retry_after=None):
     if status >= 400:
         raise MonitorError(f"Shop returned HTTP {status}")
 
+def fetch_public(url, limit):
+    try:
+        with OPENER.open(Request(url, headers={"User-Agent": UA,
+                "Accept": "text/plain, application/xml, text/xml, text/html, */*;q=0.1"}), timeout=15) as result:
+            data = result.read(limit+1)
+    except HTTPError as exc:
+        handle_http(exc.code, exc.headers.get("Retry-After"))
+        raise MonitorError(f"Unexpected HTTP {exc.code}") from None
+    if len(data) > limit:
+        raise MonitorError("Response exceeds size limit")
+    return data
+
+def is_canonical(url):
+    p = urlsplit(url)
+    return p.scheme == "https" and p.netloc == "www.gigacomputer.cz" and not p.query and not p.fragment
+
 def verify_robots(interval):
     robots = RobotFileParser()
-    p = urlsplit(URL)
-    try:
-        with OPENER.open(Request(f"{p.scheme}://{p.netloc}/robots.txt",
-                                 headers={"User-Agent": UA}), timeout=15) as result:
-            data = result.read(500001)
-        if len(data) > 500000:
-            raise MonitorError("robots.txt unexpectedly large")
-        robots.parse(data.decode("utf-8", errors="replace").splitlines())
-    except HTTPError as exc:
-        if exc.code in (404, 410):
-            return
-        handle_http(exc.code, exc.headers.get("Retry-After"))
-        raise MonitorError(f"robots.txt HTTP {exc.code}")
-    if not robots.can_fetch(UA, URL):
-        raise Denied("robots.txt disallows search URL; monitoring halted")
+    raw = fetch_public(ORIGIN + "/robots.txt", 500_000).decode("utf-8-sig")
+    robots.parse(raw.splitlines())
+    declared = [line.partition(":")[2].strip() for line in raw.splitlines()
+                if line.lower().startswith("sitemap:")]
+    if SITEMAP not in declared or not robots.can_fetch(UA, SITEMAP):
+        raise Denied("Advertised sitemap not permitted; monitoring halted")
     rate = robots.request_rate(UA)
-    delay = max(60, robots.crawl_delay(UA) or 0,
+    delay = max(3, robots.crawl_delay(UA) or 0,
                 rate.seconds / rate.requests if rate and rate.requests else 0)
-    if delay > interval:
-        raise Denied(f"robots.txt interval {delay}s exceeds configured schedule {interval}s")
+    if delay > min(interval, 15):
+        raise Denied("Crawler policy requires longer intervals; schedule needs redesign")
+    return robots, delay
+
+def sitemap_products(data):
+    if data.startswith(b"\x1f\x8b"):
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as f:
+            data = f.read(MAX_SITEMAP_BYTES + 1)
+    if len(data) > MAX_SITEMAP_BYTES or b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
+        raise MonitorError("Unsafe or excessive sitemap")
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        raise MonitorError("Invalid sitemap XML") from None
+    if root.tag.rsplit("}",1)[-1] != "urlset":
+        raise MonitorError("Unexpected sitemap type; full coverage unavailable")
+    products = set()
+    for item in root:
+        if item.tag.rsplit("}",1)[-1] != "url":
+            continue
+        loc = next((el for el in item if el.tag.rsplit("}",1)[-1] == "loc"), None)
+        if loc is not None and loc.text:
+            url = loc.text.strip()
+            if is_canonical(url) and PAGE_LINK.fullmatch(urlsplit(url).path):
+                products.add(url)
+    if not products:
+        raise MonitorError("No canonical product URLs in sitemap; refusing false empty")
+    return sorted(products)
+
+class DetailHTML(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.skip = []
+        self.in_h1 = False
+        self.headings = []
+        self.after = []
+        self.ids = set()
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript", "template"):
+            self.skip.append(tag)
+            return
+        if self.skip:
+            return
+        a = dict(attrs)
+        if tag == "meta" and a.get("itemprop") == "productID" and a.get("content"):
+            self.ids.add(a["content"])
+        if tag == "h1":
+            self.in_h1 = True
+            self.headings.append([])
+    def handle_endtag(self, tag):
+        if self.skip:
+            if tag == self.skip[-1]:
+                self.skip.pop()
+            return
+        if tag == "h1":
+            self.in_h1 = False
+    def handle_data(self, data):
+        if self.skip:
+            return
+        if self.in_h1:
+            self.headings[-1].append(data)
+        elif self.headings:
+            self.after.append(data)
+
+DETAIL_PRICE = re.compile(r"(?<![\d.,])(\d{1,3}(?:[ .]\d{3})+|\d+)\s*,\s*-\s*(?:Cena\s+)?s\s*DPH\b",re.I)
+WAREHOUSE_STOCK = re.compile(r"Centrální\s+sklad\s*\d+\s*skladem\s*(?:>\s*)?[1-9]\d*\s*ks\b",re.I)
+WAREHOUSE_OUT = re.compile(r"Centrální\s+sklad\s*\d+\s*(?:nedostupné|není skladem|skladem\s*0\s*ks|vyprodáno)",re.I)
+
+def parse_detail(html, url):
+    link = PAGE_LINK.fullmatch(urlsplit(url).path)
+    if not is_canonical(url) or not link:
+        raise MonitorError("Not a canonical product URL")
+    code = link.group(1)
+    parser = DetailHTML()
+    parser.feed(html)
+    if len(parser.headings) != 1 or parser.ids != {code}:
+        raise MonitorError(f"Product identity not verified for SKU {code}")
+    name = clean(" ".join(parser.headings[0]))
+    text = clean(" ".join(parser.after))
+    identity = CODE.search(text)
+    if not identity or identity.group(1) != code:
+        raise MonitorError(f"Visible product identity not verified for SKU {code}")
+    main = text[:identity.start()]
+    prices = list(DETAIL_PRICE.finditer(main))
+    if len(prices) != 1:
+        raise MonitorError(f"VAT price ambiguous for SKU {code}")
+    px = int(prices[0].group(1).replace(" ", "").replace(".", ""))
+    ram = set(RAM.findall(main[:prices[0].start()]))
+    if len(ram) != 1 or px <= 0:
+        raise MonitorError(f"Product RAM or price ambiguous for SKU {code}")
+    # Stock status comes from this SKU's availability block, not other variants.
+    availability = main[prices[0].end():]
+    stock_count = len(WAREHOUSE_STOCK.findall(availability))
+    out_count = len(WAREHOUSE_OUT.findall(availability))
+    warehouse_count = len(re.findall(r"Centrální\s+sklad\s*\d+", availability, re.I))
+    if not warehouse_count or stock_count + out_count != warehouse_count:
+        raise MonitorError(f"Warehouse status ambiguous for SKU {code}")
+    return {"code":code, "name":name, "ram":int(next(iter(ram))), "price":px,
+            "stock":bool(stock_count), "url":url}
 
 def parse_rows(cards, empty=False, pagination=False, count=None):
     if pagination:
@@ -141,49 +252,35 @@ def parse_rows(cards, empty=False, pagination=False, count=None):
             found[code] = {"name": name, "price": price, "url": f"{p.scheme}://{p.netloc}{p.path}"}
     return found
 
-def live_scan(interval):
-    verify_robots(interval)
-    from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
-    # The visible site search is rendered client-side; wait for its result container.
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(channel="chrome", headless=True)
-        try:
-            page = browser.new_page(user_agent=UA)
-            response = page.goto(URL, wait_until="domcontentloaded", timeout=25000)
-            if response is None:
-                raise MonitorError("No navigation response")
-            handle_http(response.status, response.headers.get("retry-after"))
-            if page.url != URL:
-                raise MonitorError("Search redirected; inspect site")
-            try:
-                page.wait_for_function(
-                    """() => {
-                      const r = document.querySelector('#lb-results');
-                      return !!r && (r.querySelector('.product h3') ||
-                        [...r.querySelectorAll('h2')].some(h => /Nebyly nalezeny žádné produkty/i.test(h.innerText)));
-                    }""", timeout=20000)
-            except BrowserTimeout:
-                raise MonitorError("Search did not render recognizable results") from None
-            results = page.locator("#lb-results")
-            cards = results.locator(".product").evaluate_all(
-                """els => els.map(el => {
-                  const h = el.querySelector('h3');
-                  const p = el.querySelector('p');
-                  return {name: h?.innerText || '', url: h?.querySelector('a')?.href || '',
-                    specs: p?.innerText || '', text: el.innerText};
-                })""")
-            empty = any(EMPTY.search(x) for x in results.locator("h2").all_inner_texts())
-            title_count = re.search(r"\((\d+)\)\s*$", page.title())
-            count = int(title_count.group(1)) if title_count else None
-            # Detect explicit pagination or load-more. If the total count is exposed,
-            # it must also equal the visible card count.
-            pagination = bool(results.locator("a[rel~=next], .pagination, .lbx-pagination").count())
-            pagination |= bool(re.search(r"načíst další|zobrazit další|\d+\s+dalších\s*\.{3}",
-                                         results.inner_text(), re.I))
-            logging.info("Rendered %d product cards; explicit empty: %s", len(cards), empty)
-            return parse_rows(cards, empty, pagination, count)
-        finally:
-            browser.close()
+def live_scan(interval, validate_sample=False):
+    robots, pause = verify_robots(interval)
+    time.sleep(pause)
+    products = sitemap_products(fetch_public(SITEMAP, MAX_SITEMAP_BYTES))
+    candidates = [url for url in products if re.search(r"(?<![a-z0-9])x280(?![a-z0-9])",urlsplit(url).path,re.I)]
+    logging.info("Sitemap: %d canonical products; %d X280 candidate URLs",len(products),len(candidates))
+    if len(candidates) > MAX_CANDIDATES:
+        raise MonitorError("Too many X280 candidates for bounded scan")
+    found = {}
+    seen = set()
+    for url in candidates:
+        if not robots.can_fetch(UA,url):
+            raise Denied("X280 product URL not permitted; monitoring halted")
+        time.sleep(pause)
+        row = parse_detail(fetch_public(url,5_000_000).decode("utf-8"),url)
+        if not MODEL.search(row["name"]) or row["code"] in seen:
+            raise MonitorError("Sitemap candidate identity ambiguous")
+        seen.add(row["code"])
+        logging.info("SKU %s | %s GB | %s CZK | in stock: %s",row["code"],row["ram"],row["price"],row["stock"])
+        if row["ram"] == 16 and row["stock"] and row["price"] <= MAX_PRICE:
+            found[row["code"]] = {"name":row["name"],"price":row["price"],"url":row["url"]}
+    if validate_sample and not candidates:
+        sample = next((url for url in products if "lenovo-thinkpad-" in url.lower() and robots.can_fetch(UA,url)),None)
+        if not sample:
+            raise MonitorError("No permitted representative ThinkPad sample")
+        time.sleep(pause)
+        row = parse_detail(fetch_public(sample,5_000_000).decode("utf-8"),sample)
+        logging.info("Representative sample: %s | SKU %s | %s GB | %s CZK | in stock: %s",row["name"],row["code"],row["ram"],row["price"],row["stock"])
+    return found
 
 def save_state(state, path=STATE_PATH):
     tmp = path.with_suffix(".tmp")
@@ -226,13 +323,13 @@ def alert_pass(found, hook, state, path=STATE_PATH):
         save_state(state, path)
 
 def run(mode, interval, hook, path=STATE_PATH):
-    if mode != "check" and not webhook_valid(hook):
+    if mode not in ("check", "validate") and not webhook_valid(hook):
         raise MonitorError("Set the Discord webhook secret; never paste it into code")
     if mode == "test-alert":
         send(hook, "✅ GigaSniper test notification — Discord is connected.")
         return
-    if mode == "check":
-        found = live_scan(interval)
+    if mode in ("check", "validate"):
+        found = live_scan(interval, validate_sample=True) if mode == "validate" else live_scan(interval)
         logging.info("Dry run: %d matching offers. No alerts or state writes.", len(found))
         return
     state = load_state(path)
@@ -257,13 +354,13 @@ def run(mode, interval, hook, path=STATE_PATH):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["check", "test-alert", "monitor"], default="check")
+    parser.add_argument("--mode", choices=["check", "validate", "test-alert", "monitor"], default="check")
     parser.add_argument("--interval", type=int, default=1200)
     args = parser.parse_args()
     if args.interval < 300:
         parser.error("interval must be at least five minutes")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    # Keep the webhook out of browser child-process environments and logs.
+    # Keep the webhook out of logs and child-process environments.
     hook = os.environ.pop("DISCORD_WEBHOOK", "")
     try:
         run(args.mode, args.interval, hook)

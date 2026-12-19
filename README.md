@@ -1,12 +1,14 @@
-# GigaSniper v2 — GitHub Actions + Discord
+# GigaSniper v3 — GitHub Actions + Discord
 
 Personal notification-only monitor for GIGACOMPUTER.cz. Matches Lenovo ThinkPad X280, 16 GB RAM, in stock, VAT-inclusive price ≤ 4,000 CZK. It never logs in or purchases anything.
 
-## Why v2?
+## Sitemap-based monitoring
 
-The live search at https://www.gigacomputer.cz/hledani/?q=ThinkPad%20X280 renders its results with JavaScript. A raw HTML-only scraper may see an empty shell. This version uses Playwright and Chrome and checks the rendered results. The browser inspection on 2026-12-18 showed no products for this exact query; the shorter X280 query was auto-corrected to an unrelated result. A real, currently available X280 card has not yet been validated. Unit test cards are synthetic.
+The original search URL is disallowed by Gigacomputer's robots.txt. This implementation never requests that URL. It uses only the explicitly advertised sitemap at https://www.gigacomputer.cz/export/sitemap/ and canonical, individually permitted product detail pages. A diagnostic on 2026-12-19 loaded 2,232 sitemap entries, including 1,608 unique canonical product URLs, and found zero X280 URLs. The sitemap may not refresh immediately, so this is not guaranteed real-time inventory coverage.
 
-The script checks robots.txt before every shop visit, refuses disallowed access, and does not bypass access restrictions or rate limits. It halts on 401/403 or disallow, backs off for 429, and fails on unrecognized results or pagination. Confirm the shop permits this kind of monitoring before enabling the schedule.
+Every scan checks robots.txt, verifies that the sitemap is still advertised and permitted, bounds the number and size of requests, waits between requests, refuses redirects, and stops on crawl restrictions and access denial. It backs off for rate limiting. Bounded coverage failures and ambiguous product data fail closed without modifying alert state. Product price, name, SKU, RAM and warehouse stock are parsed from the primary product detail content, not suggested variants. The positive X280 fixture is synthetic until a real listing is available.
+
+A change to the monitor code triggers a public-repository validation job that sends no alerts; when no X280 exists, it parses one permitted representative ThinkPad page. The five-minute monitor still requires manual activation.
 
 ## GitHub setup
 
@@ -25,11 +27,10 @@ The workflow uses repository-scoped `contents: write` to commit deduplication st
 
 ## Local Ubuntu dry run
 
-Requires Python 3 and installed Google Chrome (the script uses Playwright's chrome channel).
+Requires Python 3; no browser or third-party packages are needed.
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
 .venv/bin/python -m unittest -v
 .venv/bin/python gigasniper.py --mode check
 ```
@@ -47,7 +48,6 @@ The local version is one-shot. The GitHub workflow is what runs independently wh
 
 ## Verification status
 
-- 16 unit tests passed (synthetic card data, filter boundary, invalid results, deduplication, failure state, dry run and HTTP refusals).
-- GitHub workflow YAML parsed and opt-in gate verified.
-- Live browser inspection confirmed search URL, JavaScript-rendered results container, card layout for an unrelated product, and exact X280 search returning no products.
-- GitHub runner, shop robots policy, real X280 card, and Discord delivery still need the end-to-end checks above. No webhook or account credentials are present in this package.
+- 27 offline unit tests passed, including sitemap format and origin restrictions, target matching, product identity, unaffected alert deduplication, and refusal behavior.
+- Sitemap and a representative ThinkPad product page were fetched successfully by the separate GitHub diagnostic. No X280 product currently appeared in the sitemap.
+- Validation of live primary-product parsing is performed on the next code push. Real matching X280 parsing and Discord delivery still need confirmation. No secrets are committed.

@@ -80,5 +80,64 @@ class Tests(unittest.TestCase):
             self.assertFalse(p.exists())
             send.assert_not_called()
 
+
+class SitemapTests(unittest.TestCase):
+    def test_sitemap_canonical(self):
+        data = b'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://www.gigacomputer.cz/zbozi/123-lenovo-thinkpad-x280.html</loc></url><url><loc>https://www.gigacomputer.cz/hledani/</loc></url><url><loc>https://evil.example/zbozi/123-x280.html</loc></url></urlset>'
+        self.assertEqual(g.sitemap_products(data),["https://www.gigacomputer.cz/zbozi/123-lenovo-thinkpad-x280.html"])
+    def test_invalid_sitemaps(self):
+        for v in (b"<urlset/>", b"<sitemapindex/>", b"<html/>", b"broken XML", b"<!DOCTYPE x><urlset/>"):
+            with self.assertRaises(g.MonitorError):
+                g.sitemap_products(v)
+    def test_gzip(self):
+        import gzip
+        data = b'<urlset><url><loc>https://www.gigacomputer.cz/zbozi/123-x280.html</loc></url></urlset>'
+        self.assertEqual(g.sitemap_products(gzip.compress(data)),g.sitemap_products(data))
+
+def detail(name="Lenovo ThinkPad X280", code="123", ram=16, price="3 960", stock="skladem > 3 ks", code_visible=None):
+    return f'''<html><head><meta itemprop="productID" content="{code}"></head>
+    <body><h1>{name}</h1><p>Notebook {name} - CPU, {ram} GB, 256 GB SSD, Windows</p>
+    <div>{price},-<span>Cena s DPH</span></div><div>3 100,00 Cena bez DPH</div>
+    <div>Dostupnost</div><div>Centrální sklad 1 {stock}</div>
+    <div>Centrální sklad 2 nedostupné</div><div>Kód: {code_visible or code}</div>
+    <div>Varianty 2 000,- Cena s DPH Centrální sklad 1 skladem 3 ks</div></body></html>'''
+
+class DetailTests(unittest.TestCase):
+    URL = "https://www.gigacomputer.cz/zbozi/123-lenovo-thinkpad-x280.html"
+    def test_detail_fields(self):
+        row = g.parse_detail(detail(),self.URL)
+        self.assertEqual((row["ram"],row["price"],row["stock"],row["code"]),(16,3960,True,"123"))
+    def test_out_and_variant_not_mixed(self):
+        row = g.parse_detail(detail(stock="nedostupné"),self.URL)
+        self.assertFalse(row["stock"])
+    def test_unknown_warehouse(self):
+        with self.assertRaises(g.MonitorError):
+            g.parse_detail(detail(stock="???"),self.URL)
+    def test_different_id(self):
+        with self.assertRaises(g.MonitorError):
+            g.parse_detail(detail(code_visible="999"),self.URL)
+    def test_non_target_sample(self):
+        v = g.parse_detail(detail(name="Lenovo ThinkPad T495",ram=8,price="5 970"),self.URL)
+        self.assertEqual((v["ram"],v["price"]),(8,5970))
+    def test_no_candidate_no_product_requests(self):
+        robots = unittest.mock.Mock()
+        with patch.object(g,"verify_robots",return_value=(robots,0)), patch.object(g,"fetch_public",return_value=b'<urlset><url><loc>https://www.gigacomputer.cz/zbozi/123-lenovo-thinkpad-t495.html</loc></url></urlset>') as fetch:
+            self.assertEqual(g.live_scan(300),{})
+            fetch.assert_called_once_with(g.SITEMAP,g.MAX_SITEMAP_BYTES)
+    def test_matching_candidate(self):
+        robots = unittest.mock.Mock()
+        robots.can_fetch.return_value = True
+        xml = f'<urlset><url><loc>{self.URL}</loc></url></urlset>'.encode()
+        with patch.object(g,"verify_robots",return_value=(robots,0)), patch.object(g,"fetch_public",side_effect=[xml,detail().encode()]):
+            self.assertEqual(g.live_scan(300)["123"]["price"],3960)
+    def test_denied_no_product_fetch(self):
+        robots = unittest.mock.Mock()
+        robots.can_fetch.return_value = False
+        xml = f'<urlset><url><loc>{self.URL}</loc></url></urlset>'.encode()
+        with patch.object(g,"verify_robots",return_value=(robots,0)), patch.object(g,"fetch_public",return_value=xml) as fetch:
+            with self.assertRaises(g.Denied):
+                g.live_scan(300)
+            fetch.assert_called_once()
+
 if __name__=="__main__":
     unittest.main()

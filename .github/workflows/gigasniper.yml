@@ -1,0 +1,47 @@
+name: GigaSniper
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        description: Check site without sending, test Discord, or run monitor once
+        options:
+          - check
+          - test-alert
+          - monitor
+        default: check
+  schedule:
+    - cron: '2-57/5 * * * *'
+permissions:
+  contents: write
+concurrency:
+  group: gigasniper
+  cancel-in-progress: false
+jobs:
+  scan:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'workflow_dispatch' || (vars.MONITOR_ENABLED == 'true' && github.event.repository.private == false))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Set up dependencies
+        run: python3 -m pip install -r requirements.txt
+      - name: Run unit tests
+        run: python3 -m unittest -v
+      - name: Scan or test Discord
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          MODE: ${{ inputs.mode || 'monitor' }}
+        run: python3 gigasniper.py --mode "$MODE" --interval 300
+      - name: Persist deduplication and rate-limit state
+        if: always() && (github.event_name == 'schedule' || inputs.mode == 'monitor')
+        run: |
+          if ! git diff --quiet -- state.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -- state.json
+            git commit -m "Update GigaSniper state"
+            git push
+          fi

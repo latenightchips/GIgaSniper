@@ -1,0 +1,120 @@
+name: Sitemap diagnostic
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/sitemap-probe.yml'
+permissions: {}
+jobs:
+  inspect:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Inspect advertised sitemap (read only)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import gzip, io, re, time
+          from urllib.parse import urlsplit
+          from urllib.request import build_opener, Request, HTTPRedirectHandler
+          from urllib.robotparser import RobotFileParser
+          from xml.etree import ElementTree as ET
+
+          ORIGIN = "https://www.gigacomputer.cz"
+          ROBOTS = ORIGIN + "/robots.txt"
+          SITEMAP = ORIGIN + "/export/sitemap/"
+          UA = "GigaSniper/2.0 (personal stock alert)"
+          LIMIT = 50_000_000
+          MAX_SITEMAPS = 4
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = build_opener(NoRedirect())
+          def fetch(url, limit):
+              with opener.open(Request(url, headers={"User-Agent": UA,
+                   "Accept": "text/plain, application/xml, text/xml, */*;q=0.1"}), timeout=15) as r:
+                  data = r.read(limit + 1)
+              if len(data) > limit:
+                  raise RuntimeError("Response exceeds size limit")
+              return data
+
+          def valid_url(url):
+              p = urlsplit(url)
+              return (p.scheme == "https" and p.netloc == "www.gigacomputer.cz"
+                      and not p.query and not p.fragment)
+
+          def parse_sitemap(data):
+              if data.startswith(b"\x1f\x8b"):
+                  with gzip.GzipFile(fileobj=io.BytesIO(data)) as f:
+                      data = f.read(LIMIT + 1)
+              if len(data) > LIMIT:
+                  raise RuntimeError("Uncompressed sitemap exceeds size limit")
+              if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
+                  raise RuntimeError("XML with DTD/entity declarations refused")
+              root = ET.fromstring(data)
+              kind = root.tag.rsplit("}", 1)[-1]
+              if kind not in ("urlset", "sitemapindex"):
+                  raise RuntimeError("Response is not a sitemap")
+              entries = []
+              for item in root:
+                  if item.tag.rsplit("}", 1)[-1] != ("url" if kind == "urlset" else "sitemap"):
+                      continue
+                  loc = next((el for el in item if el.tag.rsplit("}", 1)[-1] == "loc"), None)
+                  if loc is not None and loc.text:
+                      entries.append(loc.text.strip())
+              return kind, entries
+
+          # Offline structural self-test before using the network.
+          assert parse_sitemap(b'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://www.gigacomputer.cz/zbozi/123-lenovo-thinkpad-x280.html</loc></url></urlset>')[0] == "urlset"
+          assert parse_sitemap(b'<sitemapindex><sitemap><loc>https://www.gigacomputer.cz/export/sitemap/child.xml</loc></sitemap></sitemapindex>') == ("sitemapindex", [ORIGIN + "/export/sitemap/child.xml"])
+
+          robots_text = fetch(ROBOTS, 500_000).decode("utf-8-sig")
+          rp = RobotFileParser()
+          rp.parse(robots_text.splitlines())
+          declared = [line.partition(":")[2].strip() for line in robots_text.splitlines()
+                      if line.lower().startswith("sitemap:")]
+          if SITEMAP not in declared:
+              raise RuntimeError("Expected sitemap is not currently advertised in robots.txt; stopping")
+          if not rp.can_fetch(UA, SITEMAP):
+              raise RuntimeError("Advertised sitemap not allowed for our user agent; stopping")
+          rate = rp.request_rate(UA)
+          pause = max(3, rp.crawl_delay(UA) or 0, rate.seconds / rate.requests if rate and rate.requests else 0)
+          if pause > 15:
+              raise RuntimeError("Crawler policy requires longer intervals; stopping this bounded probe")
+
+          queue = [SITEMAP]
+          seen = set()
+          products = set()
+          matches = set()
+          while queue and len(seen) < MAX_SITEMAPS:
+              url = queue.pop(0)
+              if url in seen:
+                  continue
+              if not valid_url(url) or not rp.can_fetch(UA, url):
+                  print("Skipping sitemap child not explicitly allowed by origin and crawler policy")
+                  continue
+              time.sleep(pause)
+              seen.add(url)
+              kind, entries = parse_sitemap(fetch(url, LIMIT))
+              print(f"Sitemap document: {url} | kind={kind} | entries={len(entries)}")
+              if kind == "sitemapindex":
+                  queue.extend(x for x in entries if x not in seen and x not in queue)
+              else:
+                  for link in entries:
+                      if valid_url(link) and re.fullmatch(r"/zbozi/\d+-[^/]+\.html", urlsplit(link).path):
+                          products.add(link)
+                          if re.search(r"(?<![a-z0-9])x280(?![a-z0-9])", urlsplit(link).path, re.I) and rp.can_fetch(UA, link):
+                              matches.add(link)
+          print(f"Documents read: {len(seen)} | remaining sitemap entries: {len(queue)}")
+          print(f"Unique canonical product URLs: {len(products)}")
+          print(f"Allowed candidate X280 product URLs: {len(matches)}")
+          for link in sorted(matches)[:25]:
+              print(link)
+          print("Diagnostic only. No product pages were fetched and no notifications were sent.")
+          if queue:
+              print("Coverage is incomplete because the diagnostic request limit was reached.")
+          PY
